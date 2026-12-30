@@ -2371,7 +2371,8 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       } else if (needs_full_barrier &&
                  (cs->pending_ssbo_image_flush ||
                   cs->pending_gfx_visibility_flush ||
-                  cs->pending_xfer_visibility_flush)) {
+                  (cs->pending_xfer_visibility_flush &&
+                   !cs->cmd->state.xfer_upload_recording))) {
          cs->cmd->state.cs.cdm_barrier_pending = true;
          cs->cmd->state.cs.cdm_barrier_full_needed = true;
          cs->cmd->state.cs.cdm_barrier_war_only = false;

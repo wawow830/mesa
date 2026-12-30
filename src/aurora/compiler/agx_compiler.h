@@ -2128,13 +2128,16 @@ agx_reserved_registers(const agx_context *ctx)
 static inline bool
 agx_trial_coalesces_killed_split(const agx_context *ctx)
 {
-   return (((ctx->occupancy_remat_cap || ctx->compute_split_remat) &&
-            ctx->stage == MESA_SHADER_FRAGMENT) ||
-           (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
-            ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
-            !ctx->key->is_helper) ||
-           (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
-          agx_isa_is_agx3(ctx->key->dev.encoding);
+   return ((((ctx->occupancy_remat_cap || ctx->compute_split_remat) &&
+             ctx->stage == MESA_SHADER_FRAGMENT) ||
+            (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
+             ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
+             !ctx->key->is_helper) ||
+            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
+           agx_isa_is_agx3(ctx->key->dev.encoding)) ||
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+           ctx->occupancy_remat_cap != 0 && ctx->compute_split_remat &&
+           !ctx->is_preamble && !ctx->key->is_helper);
 }
 
 static inline bool

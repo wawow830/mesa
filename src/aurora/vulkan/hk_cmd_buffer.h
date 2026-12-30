@@ -6636,7 +6636,7 @@ struct hk_xfer_range {
 /* The buffer copies, fills and updates of compute stream cs that may still run
  * when its next launch starts (hk_xfer_overlap_begin()). The next one after
  * HK_XFER_OVERLAP_MAX waits for them, which bounds the search for a conflict. */
-#define HK_XFER_OVERLAP_MAX 16u
+#define HK_XFER_OVERLAP_MAX 64u
 
 struct hk_xfer_overlap {
    const struct hk_cs *cs;

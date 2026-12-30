@@ -35941,8 +35941,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          !(agx_compiler_debug & AGX_DBG_NOSCHED) &&
          !(nir->info.stage == MESA_SHADER_VERTEX &&
            agx_shader_profile(nir)->skin_shadow);
-      const unsigned agx2_hoist_window = agx2_gfx_hoist ? AGX_HOIST_WINDOW : 0;
-      const unsigned agx2_hoist_ra_cap =
+      unsigned agx2_hoist_window = agx2_gfx_hoist ? AGX_HOIST_WINDOW : 0;
+      unsigned agx2_hoist_ra_cap =
          agx2_gfx_hoist ? AGX_HOIST_RA_CAP_TIER_SAFE : 0;
       const struct agx_shader_info saved_out = *out;
       const struct agx_shader_key saved_key = *key;
@@ -36008,6 +36008,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
+            agx2_hoist_window = 0;
+            agx2_hoist_ra_cap = 0;
             r = true;
          } else {
             agx_drop_trial(&trial, refusal);
@@ -36072,6 +36074,201 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          }
       }
 
+      /* Trial-gated NIR register-pressure reduction for high-GPR AGX2 shaders
+       * (M1/M2): mirror the AGX3 pure-NIR pressure passes (phi-load sinking,
+       * disjoint-phi packing, aggressive loop sinking, dominance-LCA sinking,
+       * and fan-in ALU hoisting) using strict zero-spill / occupancy-or-GPR
+       * acceptance before static occupancy-cliff remat. */
+      const unsigned agx2_max_trial_instrs =
+         nir->info.stage == MESA_SHADER_FRAGMENT
+            ? AGX_MAX_CLEAN_FS_TRIAL_INSTRS
+            : AGX_MAX_TRIAL_INSTRS;
+      nir_shader *agx2_work_nir = nir;
+      nir_function_impl *agx2_work_impl = impl;
+      nir_shader *agx2_owned_nir = NULL;
+      if (r && agx2_occ_remat && impl->function->is_entrypoint &&
+          out->nr_gprs > 104u && out->stats.instrs <= agx2_max_trial_instrs) {
+         for (unsigned pi = 0; pi < 5u; ++pi) {
+            if (agx_compile_should_abort())
+               break;
+            const bool is_spilling =
+               agx_spill_ops(&out->stats) != 0 ||
+               agx_effective_scratch_B(out) != 0;
+            const unsigned cur_threads =
+               out->nr_gprs
+                  ? agx_occupancy_for_register_count(out->nr_gprs).max_threads
+                  : agx2_max_threads;
+            if (!is_spilling && cur_threads >= agx2_max_threads)
+               break;
+            if (pi == 0u &&
+                (agx2_work_impl->num_blocks < 5u ||
+                 !agx_nir_has_phi_load_candidate(agx2_work_nir)))
+               continue;
+            if (pi == 1u &&
+                (agx2_work_impl->num_blocks < 5u ||
+                 !agx_nir_has_pack_disjoint_phi_candidate(agx2_work_nir)))
+               continue;
+            if (pi == 2u && !agx_nir_has_loop(agx2_work_nir))
+               continue;
+            if (pi == 3u && agx2_work_impl->num_blocks < 3u)
+               continue;
+            if (pi == 4u && !is_spilling && out->nr_gprs < 152u)
+               continue;
+
+            nir_shader *cand_nir = nir_shader_clone(NULL, agx2_work_nir);
+            if (!cand_nir)
+               continue;
+            cand_nir->options = agx2_work_nir->options;
+
+            bool changed = false;
+            if (pi == 0u) {
+               changed = agx_nir_opt_phi_loads(cand_nir);
+               if (changed)
+                  nir_opt_dce(cand_nir);
+            } else if (pi == 1u) {
+               changed = agx_nir_opt_pack_disjoint_phis(cand_nir);
+               if (changed)
+                  nir_opt_dce(cand_nir);
+            } else if (pi == 2u) {
+               changed = agx_nir_opt_sink_past_loops_ex(
+                  cand_nir, AGX_ISA_ENCODING_AGX2, true);
+               if (changed)
+                  nir_opt_dce(cand_nir);
+            } else if (pi == 3u) {
+               changed = agx_nir_opt_sink_to_lca_split(
+                  cand_nir, AGX_ISA_ENCODING_AGX2, is_spilling, false);
+            } else {
+               changed = agx_nir_opt_hoist_fanin_alu(cand_nir);
+            }
+            if (!changed) {
+               ralloc_free(cand_nir);
+               continue;
+            }
+
+            nir_function_impl *cand_impl = nir_shader_get_entrypoint(cand_nir);
+            struct agx_pre_ilp_snapshot cand_snap = {.keep_schedules = true};
+            struct util_dynarray trial = {0};
+            char refusal[AGX_REFUSAL_SIZE];
+            bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+            struct agx_shader_info info = saved_out;
+            struct agx_shader_key trial_key = saved_key;
+            unsigned offset = 0;
+            bool shifted = false;
+            ok = ok && agx_compile_function_nir_ex(
+               cand_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
+               AGX_SAMPLED_CAP_DENSE, rt_budget, opt_select_shifted_half,
+               &shifted, 0, false, agx2_sched_mode, agx2_hoist_window,
+               agx2_hoist_ra_cap, 0, 0, 0, NULL, NULL, &cand_snap, NULL);
+
+            const unsigned cand_spills =
+               ok ? agx_spill_ops(&info.stats) : UINT_MAX;
+            const unsigned cand_scratch =
+               ok ? agx_effective_scratch_B(&info) : UINT_MAX;
+            const unsigned cand_threads =
+               (ok && info.nr_gprs)
+                  ? agx_occupancy_for_register_count(info.nr_gprs).max_threads
+                  : 0;
+            const unsigned next_tier =
+               cur_threads < agx2_max_threads
+                  ? agx_max_registers_for_occupancy(cur_threads + 1u)
+                  : 0;
+
+            /* If the NIR transform reduced GPRs close to the next static
+             * occupancy tier without crossing yet, pair with split-remat. */
+            if (ok && !is_spilling && cand_spills == 0 && cand_scratch == 0 &&
+                cand_threads == cur_threads && info.nr_gprs < out->nr_gprs &&
+                next_tier > 0 && info.nr_gprs > next_tier &&
+                info.nr_gprs - next_tier <= 24u) {
+               struct util_dynarray rtrial = {0};
+               char rrefusal[AGX_REFUSAL_SIZE];
+               if (agx_begin_trial(&rtrial, binary, prefix, rrefusal)) {
+                  struct agx_shader_info rinfo = saved_out;
+                  struct agx_shader_key rkey = saved_key;
+                  unsigned roffset = 0;
+                  bool rshifted = false;
+                  struct agx_pack_gate rgate = {
+                     .cur_gprs = info.nr_gprs,
+                     .cur_threads = cand_threads,
+                     .max_gprs = next_tier,
+                     .require_zero_spills = true,
+                  };
+                  const bool rok = agx_compile_function_nir_ex(
+                     cand_nir, cand_impl, &rkey, &rtrial, &rinfo, &roffset, 0,
+                     AGX_SAMPLED_CAP_OFF, rt_budget, opt_select_shifted_half,
+                     &rshifted, next_tier, true, agx2_sched_mode,
+                     agx2_hoist_window, agx2_hoist_ra_cap, 0, 0, 0, NULL, NULL,
+                     &cand_snap, &rgate);
+                  if (rok && agx2_occupancy_remat_better(&info, &rinfo, next_tier)) {
+                     util_dynarray_fini(&trial);
+                     trial = rtrial;
+                     info = rinfo;
+                     trial_key = rkey;
+                     offset = roffset;
+                     shifted = rshifted;
+                  } else {
+                     agx_drop_trial(&rtrial, rrefusal);
+                  }
+               }
+            }
+
+            bool take = false;
+            if (ok &&
+                info.stats.texture_operations <= out->stats.texture_operations &&
+                info.device_loads <= out->device_loads &&
+                info.shared_loads <= out->shared_loads &&
+                info.stats.cf_drains <= out->stats.cf_drains &&
+                info.stats.loop_cf_drains <= out->stats.loop_cf_drains) {
+               const unsigned c_sp = agx_spill_ops(&info.stats);
+               const unsigned c_sc = agx_effective_scratch_B(&info);
+               const unsigned c_th =
+                  info.nr_gprs
+                     ? agx_occupancy_for_register_count(info.nr_gprs).max_threads
+                     : 0;
+               if (is_spilling) {
+                  if (c_th >= cur_threads && c_sc <= agx_effective_scratch_B(out) &&
+                      c_sp <= agx_spill_ops(&out->stats) &&
+                      (c_sp < agx_spill_ops(&out->stats) ||
+                       c_sc < agx_effective_scratch_B(out) ||
+                       c_th > cur_threads))
+                     take = true;
+               } else if (c_sp == 0 && c_sc == 0) {
+                  const unsigned instr_slack = MAX2(16u, out->stats.instrs / 16u);
+                  if (c_th > cur_threads &&
+                      info.stats.instrs <= out->stats.instrs + instr_slack &&
+                      info.stats.carriers <= out->stats.carriers + 2u) {
+                     take = true;
+                  } else if (c_th == cur_threads &&
+                             info.nr_gprs < out->nr_gprs &&
+                             info.stats.instrs <= out->stats.instrs + MAX2(8u, out->stats.instrs / 32u) &&
+                             info.stats.carriers <= out->stats.carriers) {
+                     take = true;
+                  }
+               }
+            }
+
+            if (take) {
+               util_dynarray_fini(binary);
+               *binary = trial;
+               *key = trial_key;
+               *out = info;
+               *offset_out = offset;
+               if (did_select_shifted_half)
+                  *did_select_shifted_half = shifted;
+               ralloc_free(snap.ctx);
+               snap = cand_snap;
+               if (agx2_owned_nir)
+                  ralloc_free(agx2_owned_nir);
+               agx2_owned_nir = cand_nir;
+               agx2_work_nir = cand_nir;
+               agx2_work_impl = cand_impl;
+            } else {
+               agx_drop_trial(&trial, refusal);
+               ralloc_free(cand_snap.ctx);
+               ralloc_free(cand_nir);
+            }
+         }
+      }
+
       /* Static occupancy-cliff recovery on AGX2 (M1/M2): when a spill-free
        * CS/FS/VS sits within <= 24 halves of the next M1 static register tier
        * (104, 112, 128, 136, 144, 160, 184, 208, 232), retry with
@@ -36079,10 +36276,6 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
        * Accept only strict occupancy tier lifts with zero spills, zero
        * scratch, non-increasing device/shared loads, texture ops, and waits,
        * and bounded instruction overhead (<= min(6.25%, occ_gain / 2)). */
-      const unsigned agx2_max_trial_instrs =
-         nir->info.stage == MESA_SHADER_FRAGMENT
-            ? AGX_MAX_CLEAN_FS_TRIAL_INSTRS
-            : AGX_MAX_TRIAL_INSTRS;
       if (r && agx2_occ_remat && out->nr_gprs > 0 &&
           agx_spill_ops(&out->stats) == 0 &&
           agx_effective_scratch_B(out) == 0 &&
@@ -36099,39 +36292,64 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             if (!next || gprs <= next || gprs - next > 24u)
                break;
 
-            struct util_dynarray trial = {0};
-            char refusal[AGX_REFUSAL_SIZE];
-            if (!agx_begin_trial(&trial, binary, prefix, refusal))
-               break;
-            struct agx_shader_info info = saved_out;
-            struct agx_shader_key trial_key = saved_key;
-            unsigned offset = 0;
-            bool shifted = false;
-            struct agx_pack_gate remat_gate = {
-               .cur_gprs = gprs,
-               .cur_threads = threads,
-               .max_gprs = next,
-               .require_zero_spills = true,
+            const struct {
+               bool split_remat;
+               enum agx_m5_sample_sched_mode sched;
+               bool enabled;
+            } agx2_trials[] = {
+               {false, agx2_sched_mode, true},
+               {true, agx2_sched_mode, true},
+               {true, AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+                agx2_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+                   threads <= 640u &&
+                   (agx2_work_nir->info.stage == MESA_SHADER_FRAGMENT ||
+                    agx2_work_nir->info.stage == MESA_SHADER_COMPUTE)},
             };
-            const bool ok = agx_compile_function_nir_ex(
-               nir, impl, &trial_key, &trial, &info, &offset, 0,
-               AGX_SAMPLED_CAP_OFF, rt_budget, opt_select_shifted_half,
-               &shifted, next, false, agx2_sched_mode, 0, 0, 0, 0, 0, NULL,
-               NULL, &snap, &remat_gate);
-            if (ok && agx2_occupancy_remat_better(out, &info, next)) {
-               util_dynarray_fini(binary);
-               *binary = trial;
-               *key = trial_key;
-               *out = info;
-               *offset_out = offset;
-               if (did_select_shifted_half)
-                  *did_select_shifted_half = shifted;
-            } else {
-               agx_drop_trial(&trial, refusal);
-               break;
+
+            bool lifted = false;
+            for (unsigned ti = 0; ti < ARRAY_SIZE(agx2_trials) && !lifted; ++ti) {
+               if (!agx2_trials[ti].enabled)
+                  continue;
+               struct util_dynarray trial = {0};
+               char refusal[AGX_REFUSAL_SIZE];
+               if (!agx_begin_trial(&trial, binary, prefix, refusal))
+                  break;
+               struct agx_shader_info info = saved_out;
+               struct agx_shader_key trial_key = saved_key;
+               unsigned offset = 0;
+               bool shifted = false;
+               struct agx_pack_gate remat_gate = {
+                  .cur_gprs = gprs,
+                  .cur_threads = threads,
+                  .max_gprs = next,
+                  .require_zero_spills = true,
+               };
+               const bool ok = agx_compile_function_nir_ex(
+                  agx2_work_nir, agx2_work_impl, &trial_key, &trial, &info, &offset, 0,
+                  AGX_SAMPLED_CAP_OFF, rt_budget, opt_select_shifted_half,
+                  &shifted, next, agx2_trials[ti].split_remat,
+                  agx2_trials[ti].sched, agx2_hoist_window, agx2_hoist_ra_cap,
+                  0, 0, 0, NULL, NULL, &snap, &remat_gate);
+               if (ok && agx2_occupancy_remat_better(out, &info, next)) {
+                  util_dynarray_fini(binary);
+                  *binary = trial;
+                  *key = trial_key;
+                  *out = info;
+                  *offset_out = offset;
+                  if (did_select_shifted_half)
+                     *did_select_shifted_half = shifted;
+                  agx2_sched_mode = agx2_trials[ti].sched;
+                  lifted = true;
+               } else {
+                  agx_drop_trial(&trial, refusal);
+               }
             }
+            if (!lifted)
+               break;
          }
       }
+      if (agx2_owned_nir)
+         ralloc_free(agx2_owned_nir);
       ralloc_free(snap.ctx);
       if (agx_compile_should_abort())
          return false;

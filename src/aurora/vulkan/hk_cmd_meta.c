@@ -1864,6 +1864,44 @@ get_image_copy_pipeline(struct vk_device *device, struct vk_meta_device *meta,
    return result;
 }
 
+static inline enum agx_barrier hk_meta_overlap_barrier(const struct hk_device *dev);
+static inline uint64_t hk_meta_level_size_B(const struct ail_layout *layout, unsigned level);
+
+static inline bool
+hk_meta_image_subresource_range(const struct hk_image *image, unsigned plane,
+                                unsigned mip, unsigned base_layer,
+                                unsigned layer_count, uint64_t *lo,
+                                uint64_t *hi)
+{
+   const struct ail_layout *layout = &image->planes[plane].layout;
+   const uint64_t base = hk_image_base_address(image, plane);
+   if (!base || !layout->size_B || layout->size_B > UINT64_MAX - base)
+      return false;
+
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D ||
+       layout->tiling == AIL_TILING_LINEAR || layer_count == 0 ||
+       mip >= ARRAY_SIZE(layout->level_offsets_B)) {
+      *lo = base;
+      *hi = base + layout->size_B;
+      return true;
+   }
+
+   const uint64_t level_size_B = hk_meta_level_size_B(layout, mip);
+   const uint64_t start_off = ail_get_layer_level_B(layout, base_layer, mip);
+   const uint64_t end_off =
+      ail_get_layer_level_B(layout, base_layer + layer_count - 1, mip) +
+      level_size_B;
+   if (!level_size_B || end_off < start_off || end_off > layout->size_B) {
+      *lo = base;
+      *hi = base + layout->size_B;
+      return true;
+   }
+
+   *lo = base + start_off;
+   *hi = base + end_off;
+   return true;
+}
+
 static void
 hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
                               struct vk_meta_device *meta,
@@ -2080,10 +2118,35 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
                                 pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                 sizeof(push), &push);
 
+         struct hk_cmd_buffer *hk_cmd =
+            container_of(cmd, struct hk_cmd_buffer, vk);
+         struct hk_device *hk_dev = hk_cmd_buffer_device(hk_cmd);
+         bool track_overlap = false;
+         bool was_overlap = false;
+         if (agx_chip_is_agx2(hk_dev->dev.chip) &&
+             !hk_cmd_alias_scope(hk_cmd) &&
+             hk_meta_overlap_barrier(hk_dev) == AGX_BARRIER_OVERLAP) {
+            const uint64_t copy_B =
+               (uint64_t)push.slice_or_layer_extent * (per_layer ? 1u : layers);
+            uint64_t src_lo = 0, src_hi = 0;
+            if (copy_B && copy_B <= UINT64_MAX - push.buffer &&
+                hk_meta_image_subresource_range(
+                   hk_image, plane, view_key.mip_level, view_key.base_layer,
+                   view_key.layer_count, &src_lo, &src_hi)) {
+               was_overlap = hk_xfer_overlap_begin(
+                  hk_cmd, &(struct hk_xfer_range){src_lo, src_hi, push.buffer,
+                                                  push.buffer + copy_B});
+               track_overlap = true;
+            }
+         }
+
          disp->CmdDispatch(vk_command_buffer_to_handle(cmd),
                            DIV_ROUND_UP(push.grid_el[0],
                                         32 * copy_texels_per_thread(&key)),
                            DIV_ROUND_UP(push.grid_el[1], 32), push.grid_el[2]);
+
+         if (track_overlap)
+            hk_xfer_overlap_end(hk_cmd, was_overlap);
       }
    }
 }
@@ -2315,10 +2378,40 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
 
          push.buffer += push.slice_or_layer_extent * layer_offs;
 
+         struct hk_cmd_buffer *hk_cmd =
+            container_of(cmd, struct hk_cmd_buffer, vk);
+         struct hk_device *hk_dev = hk_cmd_buffer_device(hk_cmd);
+         bool track_overlap = false;
+         bool was_overlap = false;
+         const bool was_xfer_upload = hk_cmd->state.xfer_upload_recording;
+         if (agx_chip_is_agx2(hk_dev->dev.chip) &&
+             !hk_cmd_alias_scope(hk_cmd) &&
+             hk_meta_overlap_barrier(hk_dev) == AGX_BARRIER_OVERLAP) {
+            const uint64_t copy_B =
+               (uint64_t)push.slice_or_layer_extent * (per_layer ? 1u : layers);
+            uint64_t dst_lo = 0, dst_hi = 0;
+            if (copy_B && copy_B <= UINT64_MAX - push.buffer &&
+                hk_meta_image_subresource_range(
+                   hk_image, plane, view_key.mip_level, view_key.base_layer,
+                   view_key.layer_count, &dst_lo, &dst_hi)) {
+               was_overlap = hk_xfer_overlap_begin(
+                  hk_cmd, &(struct hk_xfer_range){push.buffer,
+                                                  push.buffer + copy_B,
+                                                  dst_lo, dst_hi});
+               hk_cmd->state.xfer_upload_recording = true;
+               track_overlap = true;
+            }
+         }
+
          hk_meta_dispatch_to_image(cmd, disp, pipeline_layout, &push,
                                    region->imageOffset, region->imageExtent,
                                    per_layer, layers, p_format, p_format,
                                    key.block_based);
+
+         if (track_overlap) {
+            hk_cmd->state.xfer_upload_recording = was_xfer_upload;
+            hk_xfer_overlap_end(hk_cmd, was_overlap);
+         }
       }
    }
 }
@@ -2580,10 +2673,38 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
                   util_format_get_nblocksy(p_src_fmt, region->srcOffset.y),
             };
 
+            struct hk_cmd_buffer *hk_cmd =
+               container_of(cmd, struct hk_cmd_buffer, vk);
+            struct hk_device *hk_dev = hk_cmd_buffer_device(hk_cmd);
+            bool track_overlap = false;
+            bool was_overlap = false;
+            if (agx_chip_is_agx2(hk_dev->dev.chip) &&
+                !hk_cmd_alias_scope(hk_cmd) &&
+                hk_meta_overlap_barrier(hk_dev) == AGX_BARRIER_OVERLAP) {
+               uint64_t src_lo = 0, src_hi = 0, dst_lo = 0, dst_hi = 0;
+               if (hk_meta_image_subresource_range(
+                      src_hk, src_plane, src_view_key.mip_level,
+                      src_view_key.base_layer, src_view_key.layer_count,
+                      &src_lo, &src_hi) &&
+                   hk_meta_image_subresource_range(
+                      dst_hk, dst_plane, dst_view_key.mip_level,
+                      dst_view_key.base_layer, dst_view_key.layer_count,
+                      &dst_lo, &dst_hi) &&
+                   (src_hi <= dst_lo || dst_hi <= src_lo)) {
+                  was_overlap = hk_xfer_overlap_begin(
+                     hk_cmd,
+                     &(struct hk_xfer_range){src_lo, src_hi, dst_lo, dst_hi});
+                  track_overlap = true;
+               }
+            }
+
             hk_meta_dispatch_to_image(cmd, disp, pipeline_layout, &push,
                                       region->dstOffset, region->extent,
                                       per_layer, layers, p_dst_fmt, p_format,
                                       key.block_based);
+
+            if (track_overlap)
+               hk_xfer_overlap_end(hk_cmd, was_overlap);
          }
       }
    }
