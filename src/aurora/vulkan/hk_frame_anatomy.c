@@ -1507,8 +1507,11 @@ hk_fa_payload_cmd(const struct hk_frame_anatomy_rec *rec, void *payload,
    if (h->cmd_type != expect ||
        (size_t)rec->header_off + sizeof(*h) + h->size > payload_size)
       return NULL;
-   const size_t need = rec->kind == 'R' ? sizeof(struct drm_asahi_cmd_render)
-                                        : sizeof(struct drm_asahi_cmd_compute);
+   /* drm/asahi on AGX2 takes renders without the trailing optional fields. */
+   const size_t need =
+      rec->kind == 'R'
+         ? offsetof(struct drm_asahi_cmd_render, bg_eot_rsrc_spec_hi)
+         : sizeof(struct drm_asahi_cmd_compute);
    if (h->size < need)
       return NULL;
    if (hdr)
