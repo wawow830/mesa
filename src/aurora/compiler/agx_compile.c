@@ -36088,7 +36088,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       nir_shader *agx2_owned_nir = NULL;
       if (r && agx2_occ_remat && impl->function->is_entrypoint &&
           out->nr_gprs > 104u && out->stats.instrs <= agx2_max_trial_instrs) {
-         for (unsigned pi = 0; pi < 5u; ++pi) {
+         for (unsigned pi = 0; pi < 6u; ++pi) {
             if (agx_compile_should_abort())
                break;
             const bool is_spilling =
@@ -36108,7 +36108,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                 (agx2_work_impl->num_blocks < 5u ||
                  !agx_nir_has_pack_disjoint_phi_candidate(agx2_work_nir)))
                continue;
-            if (pi == 2u && !agx_nir_has_loop(agx2_work_nir))
+            if ((pi == 2u || pi == 5u) && !agx_nir_has_loop(agx2_work_nir))
                continue;
             if (pi == 3u && agx2_work_impl->num_blocks < 3u)
                continue;
@@ -36137,8 +36137,20 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             } else if (pi == 3u) {
                changed = agx_nir_opt_sink_to_lca_split(
                   cand_nir, AGX_ISA_ENCODING_AGX2, is_spilling, false);
-            } else {
+            } else if (pi == 4u) {
                changed = agx_nir_opt_hoist_fanin_alu(cand_nir);
+            } else {
+               /* A repeated read is worth 3 halves, a trial 16 */
+               changed = agx_nir_opt_remat_past_loops(cand_nir, 3, 16);
+               if (changed) {
+                  nir_opt_dce(cand_nir);
+                  nir_opt_dead_cf(cand_nir);
+                  nir_opt_dce(cand_nir);
+                  agx_nir_opt_sink_to_lca_split(
+                     cand_nir, AGX_ISA_ENCODING_AGX2, is_spilling, false);
+                  nir_opt_dce(cand_nir);
+                  nir_divergence_analysis(cand_nir);
+               }
             }
             if (!changed) {
                ralloc_free(cand_nir);
@@ -36212,7 +36224,12 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             }
 
             bool take = false;
-            if (ok &&
+            if (pi == 5u) {
+               /* This one may repeat reads, for a clear gain in threads */
+               take = ok && cand_spills == 0 && cand_scratch == 0 &&
+                      cand_threads * 8u >= cur_threads * 9u;
+            } else if (
+                ok &&
                 info.stats.texture_operations <= out->stats.texture_operations &&
                 info.device_loads <= out->device_loads &&
                 info.shared_loads <= out->shared_loads &&

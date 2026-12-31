@@ -246,6 +246,8 @@ bool agx_nir_opt_sink_to_lca_split(struct nir_shader *shader,
                                    bool split_loop_consts);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
+bool agx_nir_opt_remat_past_loops(struct nir_shader *shader, unsigned load_cost,
+                                  unsigned min_gain);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
                                    enum agx_isa_encoding encoding,
                                    unsigned budget, bool cap_rt_compute);
