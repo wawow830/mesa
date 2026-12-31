@@ -1141,15 +1141,23 @@ writes_reg(const agx_instr *I, unsigned reg)
    return false;
 }
 
-/* Last-use hints in divergent control flow, from physical liveness. On AGX3
- * (AGX3B, AGX3C, and AGX3D), physical liveness marks last uses in divergent
- * blocks while protecting every register that masked-off threads still need
- * via the inactive set. AGX2 keeps the legacy rule in divergent blocks.
+/* How many ALU instructions ahead a read has to be for a register to stay in
+ * the register cache, or 0 for the whole block. The cache holds about eight
+ * 32-bit registers. Keeping one for a distant read evicts temporaries, and each
+ * access to the register file beyond the first costs an instruction its issue
+ * slot again.
  */
-static bool
-agx_divergent_last_use(const agx_context *ctx)
+static unsigned
+agx_register_cache_window(const agx_context *ctx)
 {
-   return agx_isa_is_agx3(ctx->key->dev.encoding);
+   switch (ctx->key->dev.encoding) {
+   case AGX_ISA_ENCODING_AGX2:
+      return 8;
+   case AGX_ISA_ENCODING_AGX3B:
+      return 16;
+   default:
+      return 0;
+   }
 }
 
 static bool
@@ -1729,14 +1737,11 @@ agx_compute_register_cache(agx_context *ctx)
     * are then marked as densely as outside it.
     */
    struct physical_live phys = {0};
-   bool have_phys = false;
-   if (agx_divergent_last_use(ctx)) {
-      bool any = false;
-      agx_foreach_block(ctx, block)
-         any |= block->cf_divergent;
+   bool any_divergent = false;
+   agx_foreach_block(ctx, block)
+      any_divergent |= block->cf_divergent;
 
-      have_phys = any && physical_liveness(ctx, &phys);
-   }
+   const bool have_phys = any_divergent && physical_liveness(ctx, &phys);
 
    /* agx_lower_divergent_shuffle routes register lane indices through a
     * scratch register that must read zero in every inactive thread: the
@@ -1766,17 +1771,15 @@ agx_compute_register_cache(agx_context *ctx)
       }
 
       /* Set of registers read "soon" by an ALU instruction. These are
-       * candidates for the .cache bit. On AGX3B, bound the lookahead window to
-       * 16 ALU instructions so long basic blocks do not evict hot short-lived
-       * temporaries from the register cache for cold state read dozens or
-       * hundreds of instructions later.
+       * candidates for the .cache bit. Bound the lookahead window so long basic
+       * blocks do not evict hot short-lived temporaries from the register cache
+       * for cold state read dozens or hundreds of instructions later.
        */
-      const bool bound_agx3b_cache =
-         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-      const uint32_t agx3b_cache_window = 16;
+      const uint32_t cache_window = agx_register_cache_window(ctx);
+      const bool bound_cache = cache_window != 0;
       BITSET_DECLARE(alu_reads, AGX_NUM_REGS) = {0};
       uint32_t next_alu_read[AGX_NUM_REGS];
-      if (bound_agx3b_cache)
+      if (bound_cache)
          memset(next_alu_read, 0, sizeof(next_alu_read));
       uint32_t alu_pos = 1;
 
@@ -1794,9 +1797,9 @@ agx_compute_register_cache(agx_context *ctx)
             uint64_t reg = I->dest[d].value;
             unsigned nr = agx_index_size_16(I->dest[d]);
 
-            if (bound_agx3b_cache) {
+            if (bound_cache) {
                uint32_t next = next_alu_read[reg];
-               I->dest[d].cache = next != 0 && (alu_pos - next) <= agx3b_cache_window;
+               I->dest[d].cache = next != 0 && (alu_pos - next) <= cache_window;
                for (unsigned c = 0; c < nr; ++c)
                   next_alu_read[reg + c] = 0;
             } else {
@@ -1807,9 +1810,9 @@ agx_compute_register_cache(agx_context *ctx)
 
          agx_foreach_reg_src(I, s) {
             uint64_t reg = I->src[s].value;
-            if (bound_agx3b_cache) {
+            if (bound_cache) {
                uint32_t next = next_alu_read[reg];
-               I->src[s].cache = next != 0 && (alu_pos - next) <= agx3b_cache_window;
+               I->src[s].cache = next != 0 && (alu_pos - next) <= cache_window;
             } else {
                I->src[s].cache = BITSET_TEST(alu_reads, reg);
             }
@@ -1852,7 +1855,7 @@ agx_compute_register_cache(agx_context *ctx)
              */
             if (is_alu) {
                BITSET_SET_COUNT(alu_reads, reg, nr);
-               if (bound_agx3b_cache) {
+               if (bound_cache) {
                   for (unsigned c = 0; c < nr; ++c)
                      next_alu_read[reg + c] = alu_pos;
                }
