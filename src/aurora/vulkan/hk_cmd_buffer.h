@@ -2822,6 +2822,10 @@ struct hk_graphics_state {
     */
    uint64_t xfb_offsets;
 
+   /* Parameters of the kernel that loads the offsets from the counters, until
+    * a draw needs them. */
+   uint64_t xfb_load;
+
    /* Pointer to the GPU memory backing active transform feedback queries,
     * per-stream. Zero if no query is bound.
     */

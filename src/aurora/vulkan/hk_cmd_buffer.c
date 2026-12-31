@@ -5613,6 +5613,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (cmd->sync.in_pass) {
          hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
          hk_cdm_flush_deferred_gfx_vis(cmd, cmd->current_cs.cs);
+         /* Batched draws would overlap the ones behind the barrier. */
+         if (unlikely(cmd->gs_batch.xfb))
+            hk_tess_batch_flush(cmd);
          hk_pipeline_barrier_in_pass(cmd, pDependencyInfo);
          if (cmd->current_cs.cs) {
             cmd->current_cs.cs->app_dispatch_end = NULL;

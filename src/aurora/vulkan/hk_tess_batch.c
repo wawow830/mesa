@@ -558,7 +558,8 @@ hk_launch_tess_batched(struct hk_cmd_buffer *cmd,
 void
 hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
                      const struct libagx_gs_setup_indirect_args *gsi,
-                     struct hk_shader *vs, struct hk_shader *main,
+                     struct hk_shader *vs, struct hk_shader *xfb,
+                     struct hk_shader *main,
                      struct agx_grid grid_vs, struct agx_grid grid_gs,
                      struct agx_workgroup wg)
 {
@@ -571,6 +572,11 @@ hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
    if (g18 && batch->draws &&
        (batch->draws >= HK_AGX3D_BATCH_LAUNCHES / 2 ||
         stage_batch_g18_needs_flush(batch->stages, HK_GS_STAGES)))
+      hk_tess_batch_flush(cmd);
+
+   /* A draw continues where the one before it in the same transform feedback
+    * ended, so their kernels cannot overlap. */
+   if (xfb && batch->xfb_active)
       hk_tess_batch_flush(cmd);
    if (!stage_batch_open(cmd, batch->stages, HK_GS_STAGES))
       return;
@@ -608,12 +614,54 @@ hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
                                batch->dropped_mem, batch->last_overlap,
                                batch->last_indirect, HK_GS_STAGE_VS, vs,
                                grid_vs, wg, m5);
+   if (xfb) {
+      stage_batch_dispatch_shader(cmd, batch->stages, batch->dropped,
+                                  batch->dropped_mem, batch->last_overlap,
+                                  batch->last_indirect, HK_GS_STAGE_XFB, xfb,
+                                  agx_1d(1), agx_workgroup(1, 1, 1), m5);
+      batch->xfb = true;
+      batch->xfb_active = true;
+   }
    stage_batch_dispatch_shader(cmd, batch->stages, batch->dropped,
                                batch->dropped_mem, batch->last_overlap,
                                batch->last_indirect, HK_GS_STAGE_GS, main,
                                grid_gs, wg, m5);
 
    batch->draws++;
+}
+
+void
+hk_gs_batch_copy_xfb_counters(struct hk_cmd_buffer *cmd, enum hk_gs_stage stage,
+                              unsigned copies, uint64_t params)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_gs_batch *batch = &cmd->gs_batch;
+   assert(agx_chip_is_agx2(dev->dev.chip));
+   if (!stage_batch_open(cmd, batch->stages, HK_GS_STAGES))
+      return;
+
+   const bool overlap = !HK_PERF(dev, FULLCDMBARRIER);
+   struct hk_cs *pre_gfx = cmd->current_cs.pre_gfx;
+   const uint8_t saved_cls = cmd->state.pre_gfx_overlap_class;
+   const bool saved_recording = batch->recording;
+
+   batch->recording = true;
+   cmd->state.pre_gfx_overlap_class =
+      overlap ? HK_PRE_GFX_OVERLAP_VDM : HK_PRE_GFX_OVERLAP_NONE;
+   cmd->current_cs.pre_gfx =
+      stage_batch_prepare(cmd, batch->stages, batch->dropped,
+                          batch->dropped_mem, stage,
+                          overlap && batch->last_overlap[stage]);
+   libagx_copy_xfb_counters(cmd, agx_1d(copies),
+                            overlap ? (AGX_BARRIER_OVERLAP | AGX_PREGFX)
+                                    : (AGX_BARRIER_ALL | AGX_PREGFX),
+                            params);
+   batch->last_overlap[stage] = overlap;
+   batch->last_indirect[stage] = false;
+
+   cmd->current_cs.pre_gfx = pre_gfx;
+   cmd->state.pre_gfx_overlap_class = saved_cls;
+   batch->recording = saved_recording;
 }
 
 void
@@ -788,6 +836,8 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
          !gs->writes_images;
       gs->draws = 0;
       gs->writes_images = false;
+      gs->xfb = false;
+      gs->xfb_active = false;
       const uint32_t setup_count = util_dynarray_num_elements(
          &gs->setup_jobs, struct libagx_gs_setup_indirect_job);
       if (setup_count) {

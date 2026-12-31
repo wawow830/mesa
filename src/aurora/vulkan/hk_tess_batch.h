@@ -121,12 +121,18 @@ void hk_tess_batch_reset(struct hk_cmd_buffer *cmd);
  * 1 barrier -> all SW GS -> 1 flush instead of flushing after every stage of
  * every draw.
  *
+ * Transform feedback adds a kernel between the VS and the GS, which places the
+ * draw's output at the counter and advances it. The counters are loaded along
+ * with the VS stage and saved along with the GS stage, which only reads what
+ * that kernel latched.
+ *
  * Consecutive overlap-eligible launches of the same launch kind within a stage
  * omit the separating barrier so they overlap across cores.
  */
 enum hk_gs_stage {
    HK_GS_STAGE_SETUP,
    HK_GS_STAGE_VS,
+   HK_GS_STAGE_XFB,
    HK_GS_STAGE_GS,
    HK_GS_STAGES,
 };
@@ -141,11 +147,19 @@ struct hk_gs_batch {
    struct util_dynarray setup_jobs;
    bool recording;
    bool writes_images;
+
+   /* Any batched draw records transform feedback. */
+   bool xfb;
+
+   /* The last batched draw belongs to the active transform feedback, so its
+    * counters are saved in the batch, and the next draw needs its results. */
+   bool xfb_active;
 };
 
 /*
- * Geometry-shader draws without transform feedback, pipeline/primitives
- * counters, or ray traversal may join the batch. Admitted: AGX2 (M1/M2),
+ * Geometry-shader draws without pipeline/primitives counters or ray traversal
+ * may join the batch. Transform feedback joins only on AGX2, and only without
+ * a count pass. Admitted: AGX2 (M1/M2),
  * native AGX3B (G15/G16/G17P), and AGX3C (M5) for direct and indirect draws,
  * and direct GS draws on AGX3D (G18G; indirect G18G launches emit helper+exec
  * stream pairs directly onto pre_gfx and stay unbatched).
@@ -156,14 +170,20 @@ hk_gs_batchable(enum agx_chip chip, bool indirect, bool xfb, bool counters,
 {
    return (agx_chip_agx3bc_path(chip) || agx_chip_is_agx2(chip) ||
            (agx_chip_is_agx3d(chip) && !indirect)) &&
-          !xfb && !counters && !ray_traversal;
+          (!xfb || agx_chip_is_agx2(chip)) && !counters && !ray_traversal;
 }
 
 void hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
                           const struct libagx_gs_setup_indirect_args *gsi,
-                          struct hk_shader *vs, struct hk_shader *main,
+                          struct hk_shader *vs, struct hk_shader *xfb,
+                          struct hk_shader *main,
                           struct agx_grid grid_vs, struct agx_grid grid_gs,
                           struct agx_workgroup wg);
+
+/* Record a counter load (stage VS) or save (stage GS) into the batch. */
+void hk_gs_batch_copy_xfb_counters(struct hk_cmd_buffer *cmd,
+                                   enum hk_gs_stage stage, unsigned copies,
+                                   uint64_t params);
 
 /*
  * Batch the four pre-graphics software conservative-mesh stages

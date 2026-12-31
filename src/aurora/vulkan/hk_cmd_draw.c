@@ -18636,6 +18636,25 @@ hk_count_passthrough_gs_input(struct hk_cmd_buffer *cmd, struct agx_draw draw,
    return true;
 }
 
+/* Load the counters of the active transform feedback ahead of its first draw,
+ * or of the end if there is none. */
+static void
+hk_launch_xfb_load(struct hk_cmd_buffer *cmd, bool gs_batch)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const uint64_t params = gfx->xfb_load;
+   gfx->xfb_load = 0;
+
+   if (gs_batch) {
+      hk_gs_batch_copy_xfb_counters(cmd, HK_GS_STAGE_VS, 4, params);
+      return;
+   }
+
+   const enum agx_barrier barrier = hk_pre_gfx_weak_barrier(cmd, false);
+   libagx_copy_xfb_counters(cmd, agx_1d(4), barrier, params);
+   hk_pre_gfx_note_weak_output(cmd, barrier);
+}
+
 static __attribute__((hot)) struct agx_draw
 hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      struct agx_draw draw, bool gs_batch)
@@ -18720,7 +18739,8 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       grid_vs = agx_1d(gfx->tess.tes_direct_threads);
 
    if (gs_batch) {
-      hk_launch_gs_batched(cmd, is_indirect ? &gsi : NULL, vs, main, grid_vs,
+      hk_launch_gs_batched(cmd, is_indirect ? &gsi : NULL, vs,
+                           main->info.gs.xfb ? pre_gs : NULL, main, grid_vs,
                            grid_gs, wg);
    } else {
       const bool line_stipple = hk_line_stipple_active(cmd);
@@ -39757,11 +39777,14 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
           !hk_conservative_rast_active(cmd)) {
          const struct hk_shader *gs_main =
             hk_main_gs_variant(cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY]);
+         const struct hk_shader *gs_count =
+            hk_count_gs_variant(cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY]);
          const struct hk_shader *gs_vs =
             hk_bound_sw_vs_before_gs(&cmd->state.gfx);
          gs_batch = hk_gs_batchable(
             dev->dev.chip, agx_is_indirect(draw.b), gs_main->info.gs.xfb,
-            hk_gs_queries_active(cmd),
+            hk_gs_queries_active(cmd) ||
+               (gs_main->info.gs.xfb && gs_count->info.gs.count_words),
             gs_vs->b.info.uses_ray_traversal ||
                gs_main->b.info.uses_ray_traversal);
       }
@@ -39776,6 +39799,14 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
          cmd->gs_batch.recording = false;
          if (!ccs)
             return;
+
+         if (cmd->state.gfx.xfb_load) {
+            hk_sync_pre_gfx_wait_all(cmd, ccs);
+            hk_launch_xfb_load(cmd, gs_batch);
+            ccs = cmd->current_cs.pre_gfx;
+            if (!ccs)
+               return;
+         }
 
          /* An earlier draw can have opened the stream without the waits that
           * the kernels of this draw need. Add them before the kernels: these
@@ -46181,13 +46212,26 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
       if (cmd->current_cs.pre_gfx)
          hk_sync_pre_gfx_wait_all(cmd, cmd->current_cs.pre_gfx);
 
-      const enum agx_barrier xfb_barrier = hk_pre_gfx_weak_barrier(cmd, false);
-      libagx_copy_xfb_counters(cmd, agx_1d(copies), xfb_barrier,
-                               hk_pool_upload(cmd, &params, sizeof(params), 8));
-      hk_pre_gfx_note_weak_output(cmd, xfb_barrier);
+      const uint64_t upload = hk_pool_upload(cmd, &params, sizeof(params), 8);
+
+      if (begin && agx_chip_is_agx2(hk_cmd_buffer_device(cmd)->dev.chip)) {
+         gfx->xfb_load = upload;
+      } else if (!begin && cmd->gs_batch.xfb_active) {
+         hk_gs_batch_copy_xfb_counters(cmd, HK_GS_STAGE_GS, copies, upload);
+      } else {
+         if (gfx->xfb_load)
+            hk_launch_xfb_load(cmd, false);
+
+         const enum agx_barrier barrier = hk_pre_gfx_weak_barrier(cmd, false);
+         libagx_copy_xfb_counters(cmd, agx_1d(copies), barrier, upload);
+         hk_pre_gfx_note_weak_output(cmd, barrier);
+      }
    }
-   if (!begin)
+   if (!begin) {
       gfx->xfb_enabled = false;
+      gfx->xfb_load = 0;
+      cmd->gs_batch.xfb_active = false;
+   }
 }
 
 static void
