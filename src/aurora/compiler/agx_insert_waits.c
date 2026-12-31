@@ -106,6 +106,44 @@ struct slot {
    bool has_tex;
 };
 
+/* Messages in flight at a block boundary */
+struct wait_state {
+   struct slot slots[2];
+};
+
+static bool
+wait_state_merge(struct wait_state *dst, const struct wait_state *src)
+{
+   bool changed = false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(dst->slots); ++i) {
+      struct slot *d = &dst->slots[i];
+      const struct slot *s = &src->slots[i];
+
+      if (!s->nr_pending)
+         continue;
+
+      for (unsigned w = 0; w < ARRAY_SIZE(d->writes); ++w) {
+         changed |= (s->writes[w] & ~d->writes[w]) != 0;
+         d->writes[w] |= s->writes[w];
+      }
+      if (s->nr_pending > d->nr_pending) {
+         d->nr_pending = s->nr_pending;
+         changed = true;
+      }
+      if (s->drain_on_tg_barrier && !d->drain_on_tg_barrier) {
+         d->drain_on_tg_barrier = true;
+         changed = true;
+      }
+      if (s->has_tex && !d->has_tex) {
+         d->has_tex = true;
+         changed = true;
+      }
+   }
+
+   return changed;
+}
+
 /*
  * Insert waits within a block to stall after every async instruction. Useful
  * for debugging.
@@ -122,9 +160,9 @@ agx_insert_waits_trivial(agx_context *ctx, agx_block *block)
 }
 
 /*
- * Insert waits within a block, assuming scoreboard slots have already been
- * assigned. This waits for everything at the end of the block, rather than
- * doing something more intelligent/global. This should be optimized.
+ * Assign scoreboard slots within a block and, if insert is set, insert waits.
+ * state holds the messages in flight at the start of the block, and at the end
+ * of the block on return. Without insert, this only computes the state.
  *
  * XXX: Do any instructions read their sources asynchronously?
  */
@@ -216,17 +254,17 @@ compute_first_use_positions(agx_block *block, unsigned *stack_buf,
 }
 
 static void
-agx_insert_waits_local(agx_context *ctx, agx_block *block)
+agx_insert_waits_local(agx_context *ctx, agx_block *block,
+                       struct wait_state *state, bool insert, bool drain)
 {
-   struct slot slots[2] = {0};
+   struct slot *slots = state->slots;
    unsigned slot_min_use[2] = {UINT_MAX, UINT_MAX};
    const bool smart_waits =
       (ctx->stage == MESA_SHADER_COMPUTE ||
        ctx->stage == MESA_SHADER_FRAGMENT ||
        ctx->stage == MESA_SHADER_VERTEX) &&
       ctx->key && agx_chip_is_agx2(ctx->key->dev.chip);
-   /* Such a shader must have read before its depth operations run. A read in
-    * an earlier block is waited for at the end of that block. */
+   /* Such a shader must have read before its depth operations run. */
    const bool reads_own_zs = ctx->stage == MESA_SHADER_FRAGMENT && ctx->key &&
                              ctx->key->fs.reads_own_zs;
    unsigned block_len = 0;
@@ -238,6 +276,11 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          : NULL;
    unsigned pos = 0;
 
+   for (unsigned slot = 0; slot < ARRAY_SIZE(state->slots); ++slot) {
+      if (slots[slot].nr_pending)
+         slot_min_use[slot] = block_len;
+   }
+
    agx_foreach_instr_in_block_safe(block, I) {
       uint8_t wait_mask = 0;
 
@@ -248,7 +291,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
                continue;
 
             unsigned nr_read = agx_index_size_16(I->src[s]);
-            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(state->slots); ++slot) {
                if (slots[slot].nr_pending &&
                    BITSET_TEST_COUNT(slots[slot].writes, I->src[s].value,
                                      nr_read))
@@ -262,7 +305,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
                continue;
 
             unsigned nr_writes = agx_index_size_16(I->dest[d]);
-            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(state->slots); ++slot) {
                if (slots[slot].nr_pending &&
                    BITSET_TEST_COUNT(slots[slot].writes, I->dest[d].value,
                                      nr_writes))
@@ -271,7 +314,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          }
 
          if (reads_own_zs && instr_writes_zs_or_coverage(I)) {
-            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(state->slots); ++slot) {
                if (slots[slot].nr_pending && slots[slot].has_tex)
                   wait_mask |= BITSET_BIT(slot);
             }
@@ -279,12 +322,12 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 
          /* Check for barriers */
          if (instr_drains_tg_slots(I)) {
-            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(state->slots); ++slot) {
                if (slots[slot].nr_pending && slots[slot].drain_on_tg_barrier)
                   wait_mask |= BITSET_BIT(slot);
             }
          } else if (instr_drains_all_slots(I)) {
-            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(state->slots); ++slot) {
                if (slots[slot].nr_pending)
                   wait_mask |= BITSET_BIT(slot);
             }
@@ -400,8 +443,10 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 
       /* Insert the appropriate waits, clearing the slots */
       u_foreach_bit(slot, wait_mask) {
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-         agx_wait(&b, slot);
+         if (insert) {
+            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+            agx_wait(&b, slot);
+         }
 
          BITSET_ZERO(slots[slot].writes);
          slots[slot].nr_pending = 0;
@@ -448,14 +493,60 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
       (ctx->key && (ctx->key->no_stop ||
                     (ctx->stage == MESA_SHADER_FRAGMENT &&
                      ctx->key->fs.inside_sample_loop)));
-   if (block != agx_exit_block(ctx) || drain_exit) {
+   if (block != agx_exit_block(ctx) ? drain : drain_exit) {
       agx_builder b = agx_init_builder(ctx, agx_after_block_logical(block));
 
-      for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
-         if (slots[slot].nr_pending)
+      for (unsigned slot = 0; slot < ARRAY_SIZE(state->slots); ++slot) {
+         if (slots[slot].nr_pending && insert)
             agx_wait(&b, slot);
       }
+      memset(state, 0, sizeof(*state));
    }
+}
+
+/*
+ * Track messages across blocks, so that a branch, a loop back edge or a merge
+ * does not wait for reads that nothing needs yet. A message writes the lanes
+ * that were active when it was issued, whatever is active when it arrives.
+ *
+ * The successors of a block are its logical successors, plus the next block in
+ * program order: a subgroup whose lanes diverge runs both, with the messages of
+ * the first still in flight, and the limit on them is per subgroup.
+ *
+ * States only grow until nothing changes. Then the waits are inserted.
+ */
+static bool
+agx_insert_waits_global(agx_context *ctx)
+{
+   unsigned n = 0;
+   agx_foreach_block(ctx, block)
+      n = MAX2(n, block->index + 1);
+
+   struct wait_state *in = calloc(n, sizeof(*in));
+   if (!in)
+      return false;
+
+   bool progress;
+   do {
+      progress = false;
+      agx_foreach_block(ctx, block) {
+         struct wait_state state = in[block->index];
+         agx_insert_waits_local(ctx, block, &state, false, false);
+
+         agx_foreach_successor(block, succ)
+            progress |= wait_state_merge(&in[succ->index], &state);
+         if (block->link.next != &ctx->blocks) {
+            agx_block *next = list_entry(block->link.next, agx_block, link);
+            progress |= wait_state_merge(&in[next->index], &state);
+         }
+      }
+   } while (progress);
+
+   agx_foreach_block(ctx, block)
+      agx_insert_waits_local(ctx, block, &in[block->index], true, false);
+
+   free(in);
+   return true;
 }
 
 /*
@@ -465,10 +556,19 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 void
 agx_insert_waits(agx_context *ctx)
 {
-   agx_foreach_block(ctx, block) {
-      if (agx_compiler_debug & AGX_DBG_WAIT)
+   if (agx_compiler_debug & AGX_DBG_WAIT) {
+      agx_foreach_block(ctx, block)
          agx_insert_waits_trivial(ctx, block);
-      else
-         agx_insert_waits_local(ctx, block);
+      return;
+   }
+
+   if (agx_insert_waits_global(ctx))
+      return;
+
+   /* Out of memory: wait at the end of each block */
+
+   agx_foreach_block(ctx, block) {
+      struct wait_state state = {0};
+      agx_insert_waits_local(ctx, block, &state, true, true);
    }
 }
